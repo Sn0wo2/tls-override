@@ -5,3 +5,5 @@ services:
     ports:
       - "0.0.0.0:8787:8787"
     restart: unless-stopped
+    environment:
+      TLS_OVERRIDE_TOKEN: ${TLS_OVERRIDE_TOKEN:-}

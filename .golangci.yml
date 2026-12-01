@@ -4,13 +4,13 @@ linters:
   default: none
   exclusions:
     rules:
-      - path: ^(cmd|scripts/capture-tls)/main\.go$
+      - path: ^cmd/main\.go$
         linters:
           - maintidx
-      - path: scripts/capture-tls/main\.go$
+      - path: ^cmd/capture\.go$
         linters:
           - gosec
-        text: 'G(401|501|204):'
+        text: 'G(401|501):'
   enable:
     - asasalint
     - asciicheck

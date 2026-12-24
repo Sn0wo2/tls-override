@@ -1,6 +1,8 @@
+name: tls-override
+
 services:
-  tls-override:
-    image: ghcr.io/sn0wo2/tls-override:latest
+  app:
+    image: ghcr.io/sn0wo2/tls-override:${TAG:-latest}
     command: ["-listen", "0.0.0.0:8787"]
     ports:
       - "0.0.0.0:8787:8787"

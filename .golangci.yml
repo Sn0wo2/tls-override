@@ -64,8 +64,8 @@ linters:
     - promlinter
     - protogetter
     - recvcheck
-    - reassign
     - revive
+    - reassign
     - rowserrcheck
     - sloglint
     - spancheck

@@ -5,8 +5,8 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
-	"net/http"
 	"time"
+	"tls-override/internal/common"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/imroc/req/v3"
@@ -45,7 +45,7 @@ func (c *uTLSConn) HandshakeContext(ctx context.Context) error {
 type transportKey struct {
 	fpKey    string
 	h2       string
-	version  httpVersion
+	version  common.HTTPVersion
 	insecure bool
 	shuffle  bool
 }
@@ -66,7 +66,7 @@ func newTransportCache() *transportCache {
 }
 
 func (c *transportCache) transport(key transportKey, fp *fingerprint, h2 h2Fingerprint, hasH2 bool) *req.Transport {
-	if key.version == httpVersion11 {
+	if key.version == common.HTTPVersion11 {
 		hasH2 = false
 		h2 = h2Fingerprint{}
 	}
@@ -97,11 +97,11 @@ func newReqTransport(key transportKey, fp *fingerprint, h2 h2Fingerprint, hasH2 
 	t.SetProxy(nil)
 
 	switch key.version {
-	case httpVersion11:
+	case common.HTTPVersion11:
 		t.EnableForceHTTP1()
-	case httpVersion2:
+	case common.HTTPVersion2:
 		t.EnableForceHTTP2()
-	case httpVersionAuto:
+	case common.HTTPVersionAuto:
 	}
 
 	if hasH2 {
@@ -132,7 +132,7 @@ func newReqTransport(key transportKey, fp *fingerprint, h2 h2Fingerprint, hasH2 
 	return t
 }
 
-func dialUTLS(ctx context.Context, addr string, raw net.Conn, fp *fingerprint, version httpVersion, insecure, shuffle, hasH2 bool) (*uTLSConn, error) {
+func dialUTLS(ctx context.Context, addr string, raw net.Conn, fp *fingerprint, version common.HTTPVersion, insecure, shuffle, hasH2 bool) (*uTLSConn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
@@ -141,9 +141,9 @@ func dialUTLS(ctx context.Context, addr string, raw net.Conn, fp *fingerprint, v
 	var alpn []string
 
 	switch {
-	case version == httpVersion11:
+	case version == common.HTTPVersion11:
 		alpn = []string{"http/1.1"}
-	case version == httpVersion2:
+	case version == common.HTTPVersion2:
 		alpn = []string{"h2"}
 	case hasH2:
 		alpn = []string{"h2", "http/1.1"}
@@ -203,10 +203,22 @@ func dialUTLS(ctx context.Context, addr string, raw net.Conn, fp *fingerprint, v
 		}
 
 		if shuffle {
-			spec.Extensions = shuffleExtensions(spec.Extensions)
+			func() {
+				defer func() { _ = recover() }()
+
+				utls.ShuffleChromeTLSExtensions(spec.Extensions)
+			}()
 		}
 
-		if err := applyPresetSafe(conn, spec); err != nil {
+		if err := func() (err error) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					err = fmt.Errorf("apply preset: %v", recovered)
+				}
+			}()
+
+			return conn.ApplyPreset(spec)
+		}(); err != nil {
 			_ = raw.Close()
 
 			return nil, err
@@ -219,34 +231,11 @@ func dialUTLS(ctx context.Context, addr string, raw net.Conn, fp *fingerprint, v
 		return nil, err
 	}
 
-	if version == httpVersion2 && conn.ConnectionState().NegotiatedProtocol != "h2" {
+	if version == common.HTTPVersion2 && conn.ConnectionState().NegotiatedProtocol != "h2" {
 		_ = conn.Close()
 
 		return nil, fmt.Errorf("http2 required but negotiated %q", conn.ConnectionState().NegotiatedProtocol)
 	}
 
 	return &uTLSConn{conn}, nil
-}
-
-func shuffleExtensions(exts []utls.TLSExtension) []utls.TLSExtension {
-	defer func() { _ = recover() }()
-
-	utls.ShuffleChromeTLSExtensions(exts)
-
-	return exts
-}
-
-func applyPresetSafe(conn *utls.UConn, spec *utls.ClientHelloSpec) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("apply preset: %v", r)
-		}
-	}()
-
-	return conn.ApplyPreset(spec)
-}
-
-// plainTransport is used for http:// targets.
-func plainTransport() http.RoundTripper {
-	return &http.Transport{DisableCompression: true}
 }

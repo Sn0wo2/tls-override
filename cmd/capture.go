@@ -21,22 +21,23 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"tls-override/internal/common"
 
 	"github.com/Sn0wo2/caelum"
 	"github.com/exaring/ja4plus"
+	"github.com/labstack/echo/v5"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
 
 type captureState struct {
 	hello *tls.ClientHelloInfo
-	conn  *captureConn
-	rec   *recordingConn
 }
 
 type captureConn struct {
@@ -91,45 +92,6 @@ func (c *recordingConn) Read(p []byte) (int, error) {
 	}
 
 	return n, err
-}
-
-func (c *recordingConn) rawClientHello() []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return extractClientHello(c.buf)
-}
-
-func extractClientHello(buf []byte) []byte {
-	var hs []byte
-
-	for len(buf) >= 5 {
-		if buf[0] != 0x16 {
-			break
-		}
-
-		recLen := int(buf[3])<<8 | int(buf[4])
-		if len(buf) < 5+recLen {
-			break
-		}
-
-		hs = append(hs, buf[5:5+recLen]...)
-		buf = buf[5+recLen:]
-
-		if len(hs) >= 4 {
-			msgLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
-			if len(hs) >= 4+msgLen {
-				msg := hs[:4+msgLen]
-				out := make([]byte, 0, 5+len(msg))
-				out = append(out, 0x16, 0x03, 0x01, byte(len(msg)>>8&0xff), byte(len(msg)&0xff))
-				out = append(out, msg...)
-
-				return out
-			}
-		}
-	}
-
-	return nil
 }
 
 func isGREASE16(v uint16) bool { return v&0x0f0f == 0x0a0a && v>>8 == v&0xff }
@@ -317,31 +279,6 @@ func (h h2Capture) akamai() string {
 	return sb.String()
 }
 
-func selfSignedCert() (tls.Certificate, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "tls-override-capture"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
-	}
-
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
-}
-
 func runCapture(listen, certFile, keyFile string, reg *registry, token string, logger *log.Logger) error {
 	var (
 		cert tls.Certificate
@@ -353,10 +290,28 @@ func runCapture(listen, certFile, keyFile string, reg *registry, token string, l
 			return err
 		}
 	} else {
-		cert, err = selfSignedCert()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return err
 		}
+
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			Subject:      pkix.Name{CommonName: "tls-override-capture"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		}
+
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			return err
+		}
+
+		cert = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	}
 
 	base := &tls.Config{
@@ -366,7 +321,14 @@ func runCapture(listen, certFile, keyFile string, reg *registry, token string, l
 	}
 	base.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		if rec, ok := hello.Conn.(*recordingConn); ok && rec.owner != nil {
-			rec.owner.state.hello = cloneHello(hello)
+			helloCopy := *hello
+			helloCopy.CipherSuites = slices.Clone(hello.CipherSuites)
+			helloCopy.Extensions = slices.Clone(hello.Extensions)
+			helloCopy.SupportedCurves = slices.Clone(hello.SupportedCurves)
+			helloCopy.SupportedPoints = slices.Clone(hello.SupportedPoints)
+			helloCopy.SupportedVersions = slices.Clone(hello.SupportedVersions)
+			helloCopy.SupportedProtos = slices.Clone(hello.SupportedProtos)
+			rec.owner.state.hello = &helloCopy
 		}
 
 		inner := &tls.Config{
@@ -384,12 +346,15 @@ func runCapture(listen, certFile, keyFile string, reg *registry, token string, l
 		return err
 	}
 
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := echo.New()
+	handler := echo.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveCapture(w, r, reg, token)
-	})
+	}))
+	server.Any("/", handler)
+	server.Any("/*", handler)
 
 	srv := &http.Server{
-		Handler:           handler,
+		Handler:           server,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		TLSConfig:         &tls.Config{NextProtos: []string{"h2", "http/1.1"}},
@@ -426,8 +391,7 @@ func (l *captureListener) Accept() (net.Conn, error) {
 
 	rec := &recordingConn{Conn: raw}
 	tlsConn := tls.Server(rec, l.cfg)
-	cc := &captureConn{Conn: tlsConn, rec: rec, state: &captureState{rec: rec}}
-	cc.state.conn = cc
+	cc := &captureConn{Conn: tlsConn, rec: rec, state: &captureState{}}
 	rec.owner = cc
 
 	return cc, nil
@@ -440,8 +404,8 @@ func serveCapture(w http.ResponseWriter, r *http.Request, reg *registry, token s
 			provided = r.URL.Query().Get("token")
 		}
 
-		if !tokenOK(provided, token) {
-			writeError(nil, w, r, http.StatusUnauthorized, "invalid or missing token")
+		if !(common.Struct{}).TokenOK(provided, token) {
+			(common.Struct{}).WriteError(nil, w, r, http.StatusUnauthorized, "invalid or missing token")
 
 			return
 		}
@@ -457,8 +421,35 @@ func serveCapture(w http.ResponseWriter, r *http.Request, reg *registry, token s
 		sni = cc.Conn.ConnectionState().ServerName
 		alpn = cc.Conn.ConnectionState().NegotiatedProtocol
 
-		rawHello = cc.rec.rawClientHello()
-		if hello := captureHello(cc); hello != nil {
+		cc.rec.mu.Lock()
+		buf := slices.Clone(cc.rec.buf)
+		cc.rec.mu.Unlock()
+
+		var handshake []byte
+
+		for len(buf) >= 5 && buf[0] == 0x16 {
+			recordLen := int(buf[3])<<8 | int(buf[4])
+			if len(buf) < 5+recordLen {
+				break
+			}
+
+			handshake = append(handshake, buf[5:5+recordLen]...)
+			buf = buf[5+recordLen:]
+
+			if len(handshake) >= 4 {
+				messageLen := int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+				if len(handshake) >= 4+messageLen {
+					message := handshake[:4+messageLen]
+					rawHello = make([]byte, 0, 5+len(message))
+					rawHello = append(rawHello, 0x16, 0x03, 0x01, byte(len(message)>>8&0xff), byte(len(message)&0xff))
+					rawHello = append(rawHello, message...)
+
+					break
+				}
+			}
+		}
+
+		if hello := cc.state.hello; hello != nil {
 			var version uint16 = 0x0303
 			if len(rawHello) >= 11 {
 				version = uint16(rawHello[9])<<8 | uint16(rawHello[10])
@@ -497,7 +488,7 @@ func serveCapture(w http.ResponseWriter, r *http.Request, reg *registry, token s
 	if name := strings.TrimSpace(r.URL.Query().Get("save")); name != "" {
 		saved, err := saveCapture(reg, name, rawHello, h2str)
 		if err != nil {
-			writeError(nil, w, r, http.StatusBadRequest, err.Error())
+			(common.Struct{}).WriteError(nil, w, r, http.StatusBadRequest, err.Error())
 
 			return
 		}
@@ -515,33 +506,13 @@ func serveCapture(w http.ResponseWriter, r *http.Request, reg *registry, token s
 	_ = enc.Encode(result) //nolint:errchkjson // map is built internally
 }
 
-func cloneHello(h *tls.ClientHelloInfo) *tls.ClientHelloInfo {
-	c := *h
-	c.CipherSuites = append([]uint16(nil), h.CipherSuites...)
-	c.Extensions = append([]uint16(nil), h.Extensions...)
-	c.SupportedCurves = append([]tls.CurveID(nil), h.SupportedCurves...)
-	c.SupportedPoints = append([]uint8(nil), h.SupportedPoints...)
-	c.SupportedVersions = append([]uint16(nil), h.SupportedVersions...)
-	c.SupportedProtos = append([]string(nil), h.SupportedProtos...)
-
-	return &c
-}
-
-func captureHello(cc *captureConn) *tls.ClientHelloInfo {
-	if cc == nil || cc.state == nil {
-		return nil
-	}
-
-	return cc.state.hello
-}
-
 func saveCapture(reg *registry, name string, rawHello []byte, h2str string) (string, error) {
 	name = normalizeName(name)
-	if !validFingerprintName(name) {
+	if !validName(name) {
 		return "", fmt.Errorf("invalid fingerprint name %q", name)
 	}
 
-	dir := reg.saveDir()
+	dir := reg.dir
 	if dir == "" {
 		return "", errors.New("no -fingerprints directory configured")
 	}
@@ -566,8 +537,6 @@ func saveCapture(reg *registry, name string, rawHello []byte, h2str string) (str
 		if err := os.WriteFile(h2path, []byte(h2str), 0o600); err != nil { //nolint:gosec // name validated [a-z0-9_.]+
 			return "", err
 		}
-	} else {
-		_ = os.Remove(h2path) //nolint:gosec // name validated
 	}
 
 	fp, err := rawFingerprint(rawHello, name, rawHello)

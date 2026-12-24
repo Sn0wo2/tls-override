@@ -20,27 +20,6 @@ import (
 //go:embed fingerprints
 var builtinFingerprints embed.FS
 
-type httpVersion int
-
-const (
-	httpVersionAuto httpVersion = iota
-	httpVersion11
-	httpVersion2
-)
-
-func parseHTTPVersion(value string) (httpVersion, error) {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "auto":
-		return httpVersionAuto, nil
-	case "1", "1.1", "http/1.1", "http1", "h1":
-		return httpVersion11, nil
-	case "2", "2.0", "http/2", "http/2.0", "http2", "h2":
-		return httpVersion2, nil
-	default:
-		return httpVersionAuto, fmt.Errorf("invalid tls-http-version %q (use auto, 1.1, or 2)", value)
-	}
-}
-
 // h2Fingerprint is a parsed Akamai-style HTTP/2 fingerprint (req v3 layout).
 type h2Fingerprint struct {
 	settings          []reqhttp2.Setting
@@ -51,97 +30,74 @@ type h2Fingerprint struct {
 	hasHeaderPriority bool
 }
 
-var pseudoHeaderNames = map[string]string{
-	"m": ":method", "a": ":authority", "s": ":scheme", "p": ":path",
-}
-
-func (h h2Fingerprint) Akamai() string {
-	wu := h.wuString()
-	if wu == "0" {
-		wu = "00"
+func (h h2Fingerprint) String() string {
+	settings := make([]string, 0, len(h.settings))
+	for _, setting := range h.settings {
+		settings = append(settings, strconv.FormatUint(uint64(setting.ID), 10)+":"+strconv.FormatUint(uint64(setting.Val), 10))
 	}
 
-	return strings.Join([]string{h.settingsString(), wu, h.prioritiesString(), h.pseudoStringRaw()}, "|")
-}
+	priorities := []string{"0"}
+	if len(h.priorities) != 0 {
+		priorities = make([]string, 0, len(h.priorities))
+		for _, priority := range h.priorities {
+			exclusive := 0
+			if priority.PriorityParam.Exclusive {
+				exclusive = 1
+			}
 
-func (h h2Fingerprint) String() string {
-	base := strings.Join([]string{h.settingsString(), h.wuString(), h.prioritiesString(), h.pseudoStringRaw()}, "|")
-	if hp := h.headerPriorityString(); hp != "" && hp != "0:0:1" {
-		return base + "|" + hp
+			priorities = append(priorities, strings.Join([]string{
+				strconv.FormatUint(uint64(priority.StreamID), 10),
+				strconv.FormatUint(uint64(priority.PriorityParam.StreamDep), 10),
+				strconv.Itoa(exclusive),
+				strconv.Itoa(int(priority.PriorityParam.Weight) + 1),
+			}, ":"))
+		}
+	}
+
+	pseudo := "m,a,s,p"
+
+	if len(h.pseudoOrder) != 0 {
+		short := make([]string, 0, len(h.pseudoOrder))
+		for _, name := range h.pseudoOrder {
+			switch name {
+			case ":method":
+				short = append(short, "m")
+			case ":authority":
+				short = append(short, "a")
+			case ":scheme":
+				short = append(short, "s")
+			case ":path":
+				short = append(short, "p")
+			}
+		}
+
+		pseudo = strings.Join(short, ",")
+	}
+
+	base := strings.Join([]string{
+		strings.Join(settings, ";"),
+		strconv.FormatUint(uint64(h.windowUpdate), 10),
+		strings.Join(priorities, ","),
+		pseudo,
+	}, "|")
+
+	if h.hasHeaderPriority {
+		exclusive := 0
+		if h.headerPriority.Exclusive {
+			exclusive = 1
+		}
+
+		headerPriority := strings.Join([]string{
+			strconv.Itoa(exclusive),
+			strconv.FormatUint(uint64(h.headerPriority.StreamDep), 10),
+			strconv.Itoa(int(h.headerPriority.Weight) + 1),
+		}, ":")
+		if headerPriority != "0:0:1" {
+			return base + "|" + headerPriority
+		}
 	}
 
 	return base
-}
-
-func (h h2Fingerprint) settingsString() string {
-	parts := make([]string, 0, len(h.settings))
-	for _, s := range h.settings {
-		parts = append(parts, strconv.FormatUint(uint64(s.ID), 10)+":"+strconv.FormatUint(uint64(s.Val), 10))
-	}
-
-	return strings.Join(parts, ";")
-}
-
-func (h h2Fingerprint) prioritiesString() string {
-	if len(h.priorities) == 0 {
-		return "0"
-	}
-
-	parts := make([]string, 0, len(h.priorities))
-	for _, p := range h.priorities {
-		excl := 0
-		if p.PriorityParam.Exclusive {
-			excl = 1
-		}
-
-		parts = append(parts, strings.Join([]string{
-			strconv.FormatUint(uint64(p.StreamID), 10),
-			strconv.FormatUint(uint64(p.PriorityParam.StreamDep), 10),
-			strconv.Itoa(excl),
-			strconv.Itoa(int(p.PriorityParam.Weight) + 1),
-		}, ":"))
-	}
-
-	return strings.Join(parts, ",")
-}
-
-func (h h2Fingerprint) pseudoStringRaw() string {
-	if len(h.pseudoOrder) == 0 {
-		return "m,a,s,p"
-	}
-
-	short := make([]string, 0, 4)
-
-	for _, name := range h.pseudoOrder {
-		for k, v := range pseudoHeaderNames {
-			if v == name {
-				short = append(short, k)
-			}
-		}
-	}
-
-	return strings.Join(short, ",")
-}
-
-func (h h2Fingerprint) headerPriorityString() string {
-	if !h.hasHeaderPriority {
-		return ""
-	}
-
-	excl := 0
-	if h.headerPriority.Exclusive {
-		excl = 1
-	}
-
-	return strings.Join([]string{
-		strconv.Itoa(excl),
-		strconv.FormatUint(uint64(h.headerPriority.StreamDep), 10),
-		strconv.Itoa(int(h.headerPriority.Weight) + 1),
-	}, ":")
-}
-
-func (h h2Fingerprint) wuString() string {
-	return strconv.FormatUint(uint64(h.windowUpdate), 10)
 }
 
 func parsePriorityTriple(s string, wantStream bool) (reqhttp2.PriorityParam, uint32, error) {
@@ -322,8 +278,18 @@ func parseH2Fingerprint(s string) (h2Fingerprint, error) {
 	for _, p := range order {
 		p = strings.TrimSpace(p)
 
-		full, ok := pseudoHeaderNames[p]
-		if !ok {
+		var full string
+
+		switch p {
+		case "m":
+			full = ":method"
+		case "a":
+			full = ":authority"
+		case "s":
+			full = ":scheme"
+		case "p":
+			full = ":path"
+		default:
 			return h, fmt.Errorf("bad pseudo header %q", p)
 		}
 
@@ -353,14 +319,6 @@ func parseH2Fingerprint(s string) (h2Fingerprint, error) {
 	return h, nil
 }
 
-const (
-	h2Chrome  = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p|1:0:256"
-	h2Firefox = "1:65536;4:131072;5:16384|12517377|3:0:0:201,5:0:0:101,7:0:0:1,9:7:0:1,11:3:0:1,13:0:0:241|m,p,a,s|0:13:42"
-	h2Safari  = "4:4194304;3:100|10485760|0|m,s,p,a"
-	h2IOS     = "4:2097152;3:100|10485760|0|m,s,p,a"
-	h2Android = "4:16777216|16711681|0|m,p,a,s"
-)
-
 func mustH2(s string) h2Fingerprint {
 	h, err := parseH2Fingerprint(s)
 	if err != nil {
@@ -378,12 +336,6 @@ type fingerprint struct {
 	spec    func() *utls.ClientHelloSpec // nil => golang
 	h2      h2Fingerprint
 	hasH2   bool
-}
-
-func (f *fingerprint) clone() *fingerprint {
-	c := *f
-
-	return &c
 }
 
 func sha256Key(data []byte) string {
@@ -421,27 +373,7 @@ type registry struct {
 
 func newRegistry(dir string) (*registry, error) {
 	r := &registry{items: map[string]*fingerprint{}, dir: dir}
-	r.registerBuiltins()
 
-	if err := r.loadFS(builtinFingerprints, "fingerprints", "builtin"); err != nil {
-		return nil, err
-	}
-
-	if dir != "" {
-		if err := r.loadDir(dir); err != nil {
-			return nil, err
-		}
-	}
-
-	return r, nil
-}
-
-func (r *registry) register(name string, f *fingerprint) {
-	f.name = name
-	r.items[name] = f
-}
-
-func (r *registry) registerBuiltins() {
 	ids := map[string]utls.ClientHelloID{
 		"chrome":       utls.HelloChrome_Auto,
 		"chrome_auto":  utls.HelloChrome_Auto,
@@ -472,15 +404,15 @@ func (r *registry) registerBuiltins() {
 		}
 		switch name {
 		case "chrome", "chrome_auto", "chrome120", "chrome133", "edge", "edge_auto":
-			f.h2, f.hasH2 = mustH2(h2Chrome), true
+			f.h2, f.hasH2 = mustH2("1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p|1:0:256"), true
 		case "firefox", "firefox_auto":
-			f.h2, f.hasH2 = mustH2(h2Firefox), true
+			f.h2, f.hasH2 = mustH2("1:65536;4:131072;5:16384|12517377|3:0:0:201,5:0:0:101,7:0:0:1,9:7:0:1,11:3:0:1,13:0:0:241|m,p,a,s|0:13:42"), true
 		case "safari", "safari_auto":
-			f.h2, f.hasH2 = mustH2(h2Safari), true
+			f.h2, f.hasH2 = mustH2("4:4194304;3:100|10485760|0|m,s,p,a"), true
 		case "ios", "ios_auto":
-			f.h2, f.hasH2 = mustH2(h2IOS), true
+			f.h2, f.hasH2 = mustH2("4:2097152;3:100|10485760|0|m,s,p,a"), true
 		case "android", "okhttp":
-			f.h2, f.hasH2 = mustH2(h2Android), true
+			f.h2, f.hasH2 = mustH2("4:16777216|16711681|0|m,p,a,s"), true
 		}
 
 		r.register(name, f)
@@ -488,15 +420,30 @@ func (r *registry) registerBuiltins() {
 
 	golangID := utls.HelloGolang
 	r.register("golang", &fingerprint{name: "golang", key: golangID.Str(), helloID: &golangID})
-	r.register("go", r.items["golang"].clone())
-	r.items["go"].name = "go"
+	goFP := *r.items["golang"]
+	r.register("go", &goFP)
+
+	if err := r.loadFS(builtinFingerprints, "fingerprints", "builtin"); err != nil {
+		return nil, err
+	}
+
+	if dir != "" {
+		if err := r.loadFS(os.DirFS(dir), ".", "fingerprints "+dir); err != nil {
+			return nil, err
+		}
+	}
+
+	return r, nil
+}
+
+func (r *registry) register(name string, f *fingerprint) {
+	f.name = name
+	r.items[name] = f
 }
 
 func (r *registry) loadFS(fsys fs.FS, root, layer string) error {
 	tls := map[string][]string{}
 	h2s := map[string]string{}
-
-	var names []string
 
 	err := fs.WalkDir(fsys, root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -531,7 +478,6 @@ func (r *registry) loadFS(fsys fs.FS, root, layer string) error {
 			}
 
 			tls[name] = append(tls[name], path)
-			names = append(names, name)
 		case ".h2":
 			if !validName(name) {
 				return fmt.Errorf("invalid fingerprint name %q", name)
@@ -591,10 +537,6 @@ func (r *registry) loadFS(fsys fs.FS, root, layer string) error {
 	return nil
 }
 
-func (r *registry) loadDir(dir string) error {
-	return r.loadFS(os.DirFS(dir), ".", "fingerprints "+dir)
-}
-
 func (r *registry) get(name string) (*fingerprint, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -603,10 +545,6 @@ func (r *registry) get(name string) (*fingerprint, bool) {
 
 	return f, ok
 }
-
-func (r *registry) saveDir() string { return r.dir }
-
-func validFingerprintName(s string) bool { return validName(normalizeName(s)) }
 
 func (r *registry) add(name string, fp *fingerprint) {
 	r.mu.Lock()
@@ -627,8 +565,11 @@ func parseFingerprintData(data []byte, name string) (*fingerprint, error) {
 		return rawFingerprint(raw, name, data)
 	}
 
-	if isJA3(s) {
-		return parseJA3(s, name, data)
+	if strings.Count(s, ",") == 4 {
+		first, _, ok := strings.Cut(s, ",")
+		if _, err := strconv.Atoi(first); ok && err == nil {
+			return parseJA3(s, name, data)
+		}
 	}
 	// raw binary (.bin)
 	if len(data) > 0 && data[0] == 0x16 {
@@ -701,30 +642,7 @@ func validateSpec(spec *utls.ClientHelloSpec) (err error) {
 	return u.BuildHandshakeState()
 }
 
-var defaultSigAlgs = []utls.SignatureScheme{
-	utls.ECDSAWithP256AndSHA256, utls.PSSWithSHA256, utls.PKCS1WithSHA256,
-	utls.ECDSAWithP384AndSHA384, utls.PSSWithSHA384, utls.PKCS1WithSHA384,
-	utls.PSSWithSHA512, utls.PKCS1WithSHA512, utls.PKCS1WithSHA1,
-}
-
 func isGREASE(v uint16) bool { return v&0x0f0f == 0x0a0a && v>>8 == v&0xff }
-
-func isJA3(s string) bool {
-	if strings.Count(s, ",") != 4 {
-		return false
-	}
-
-	first, _, ok := strings.Cut(s, ",")
-	if !ok {
-		return false
-	}
-
-	if _, err := strconv.Atoi(first); err != nil {
-		return false
-	}
-
-	return true
-}
 
 func decodeRawClientHelloString(s string) ([]byte, bool) {
 	s = strings.TrimSpace(s)
@@ -767,17 +685,7 @@ func parseUint16List(s string) []uint16 {
 	return out
 }
 
-// parseJA3 converts a JA3 string into a utls spec (best effort; see docs).
 func parseJA3(s, name string, keySrc []byte) (*fingerprint, error) {
-	f, err := buildJA3Spec(s, name, keySrc)
-	if err != nil {
-		return nil, err
-	}
-
-	return f, nil
-}
-
-func buildJA3Spec(s, name string, keySrc []byte) (*fingerprint, error) {
 	parts := strings.Split(s, ",")
 	if len(parts) != 5 {
 		return nil, fmt.Errorf("fingerprint %q: bad JA3 %q", name, s)
@@ -857,7 +765,11 @@ func buildJA3Spec(s, name string, keySrc []byte) (*fingerprint, error) {
 				}
 			case 13:
 				if e, ok := ext.(*utls.SignatureAlgorithmsExtension); ok {
-					e.SupportedSignatureAlgorithms = append([]utls.SignatureScheme(nil), defaultSigAlgs...)
+					e.SupportedSignatureAlgorithms = []utls.SignatureScheme{
+						utls.ECDSAWithP256AndSHA256, utls.PSSWithSHA256, utls.PKCS1WithSHA256,
+						utls.ECDSAWithP384AndSHA384, utls.PSSWithSHA384, utls.PKCS1WithSHA384,
+						utls.PSSWithSHA512, utls.PKCS1WithSHA512, utls.PKCS1WithSHA1,
+					}
 				}
 			case 43:
 				if e, ok := ext.(*utls.SupportedVersionsExtension); ok {
@@ -921,8 +833,11 @@ func (r *registry) parseFingerprint(input string) (*fingerprint, error) {
 		return rawFingerprint(raw, "inline", raw)
 	}
 
-	if isJA3(s) {
-		return parseJA3(s, "inline", []byte(s))
+	if strings.Count(s, ",") == 4 {
+		first, _, ok := strings.Cut(s, ",")
+		if _, err := strconv.Atoi(first); ok && err == nil {
+			return parseJA3(s, "inline", []byte(s))
+		}
 	}
 
 	name := normalizeName(s)

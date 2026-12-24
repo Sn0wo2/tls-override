@@ -2,74 +2,102 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*"]
   workflow_dispatch:
     inputs:
+      version:
+        description: Version to release (e.g. 0.1.1)
+        required: true
+        type: string
       snapshot:
-        description: Build a snapshot without publishing
+        description: Build a snapshot without tagging or publishing
         type: boolean
-        default: true
+      chocolatey_only:
+        description: Push the existing release's Chocolatey package
+        type: boolean
 
 permissions: {}
 
 concurrency:
-  group: release-${{ inputs.snapshot && 'snapshot' || 'publish' }}-${{ github.ref }}
+  group: >-
+    release-${{ inputs.snapshot && format('snapshot-{0}', github.ref) ||
+    format('publish-{0}', startsWith(inputs.version || github.ref_name, 'v') &&
+    (inputs.version || github.ref_name) || format('v{0}', inputs.version || github.ref_name)) }}
   cancel-in-progress: ${{ inputs.snapshot == true }}
 
 jobs:
-  check-release:
-    if: github.ref_type == 'tag' && !inputs.snapshot
+  prepare:
+    if: ${{ !inputs.chocolatey_only }}
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       checks: read
     outputs:
       skip: ${{ steps.release.outputs.skip }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.tag.outputs.sha || steps.release.outputs.sha }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Check for an already published release
+      - uses: Sn0wo2/actions/release-prepare@v1
         id: release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/check-release.js
-
-      - name: Reuse CI checks for this commit
-        if: steps.release.outputs.skip != 'true'
-        timeout-minutes: 15
-        uses: lewagon/wait-on-check-action@v1.9.1
         with:
-          ref: ${{ github.sha }}
-          check-name: Checks
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          allowed-conclusions: success
+          version: ${{ inputs.version || github.ref_name }}
+          snapshot: ${{ inputs.snapshot }}
+
+      - uses: Sn0wo2/actions/reuse-ci@v1
+        id: ci
+        if: github.event_name == 'push' && steps.release.outputs.skip != 'true'
+        timeout-minutes: 15
+
+      - uses: actions/setup-go@v7
+        if: &check steps.release.outputs.skip != 'true' && steps.ci.outputs.reused != 'true'
+        with:
+          go-version-file: go.mod
+
+      - uses: golangci/golangci-lint-action@v10.0.0
+        if: *check
+        with:
+          version: latest
+
+      - uses: extractions/setup-just@v4
+        if: *check
+
+      - name: Check the release candidate
+        if: *check
+        run: just test security
+
+      - uses: Sn0wo2/actions/release-tag@v1
+        id: tag
+        if: ${{ !inputs.snapshot && steps.release.outputs.skip != 'true' }}
+        with:
+          version: ${{ steps.release.outputs.version }}
 
   snapshot:
+    needs: prepare
     if: inputs.snapshot
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - &setup_go
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
-      - uses: docker/setup-buildx-action@v4
-
-      - uses: crazy-max/ghaction-github-runtime@v4
+      - uses: Sn0wo2/actions/goreleaser-setup@v1
 
       - uses: goreleaser/goreleaser-action@v7
         with:
           args: release --clean --snapshot
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: v${{ needs.prepare.outputs.version }}
 
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
@@ -78,6 +106,9 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.nupkg
+            dist/winget/manifests/**/*.yaml
+            dist/scoop/bucket/*.json
             dist/*checksums.txt
             dist/artifacts.json
             dist/metadata.json
@@ -86,36 +117,38 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: check-release
-    if: >-
-      github.ref_type == 'tag' && !inputs.snapshot &&
-      needs.check-release.outputs.skip != 'true'
+    needs: prepare
+    if: ${{ !inputs.snapshot && needs.prepare.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - *checkout
+
+      - *setup_go
+
+      - uses: Sn0wo2/actions/goreleaser-setup@v1
         with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-
-      - uses: docker/setup-buildx-action@v4
-
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: crazy-max/ghaction-github-runtime@v4
+          login: true
 
       - uses: goreleaser/goreleaser-action@v7
         with:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: v${{ needs.prepare.outputs.version }}
+          SCOOP_TOKEN: ${{ secrets.SCOOP_TOKEN }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+  chocolatey:
+    if: ${{ inputs.chocolatey_only && !inputs.snapshot }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: Sn0wo2/actions/chocolatey-push@v1
+        with:
+          version: ${{ inputs.version }}
+          api-key: ${{ secrets.CHOCOLATEY_API_KEY }}

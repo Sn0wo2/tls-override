@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM alpine AS certs
+FROM --platform=$BUILDPLATFORM docker.io/library/alpine AS certs
 RUN apk add --no-cache ca-certificates && mkdir -p /cache/home/nonroot/.cache && chown -R 65532:65532 /cache/home/nonroot
 
 FROM gcr.io/distroless/base-nossl-debian13:nonroot

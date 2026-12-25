@@ -19,10 +19,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: >-
-    release-${{ inputs.snapshot && format('snapshot-{0}', github.ref) ||
-    format('publish-{0}', startsWith(inputs.version || github.ref_name, 'v') &&
-    (inputs.version || github.ref_name) || format('v{0}', inputs.version || github.ref_name)) }}
+  group: release-${{ inputs.snapshot && format('snapshot-{0}', github.ref) || 'publish' }}
   cancel-in-progress: ${{ inputs.snapshot == true }}
 
 jobs:
@@ -99,6 +96,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: v${{ needs.prepare.outputs.version }}
 
+      - uses: Sn0wo2/actions/podman@v1
+
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -141,6 +140,10 @@ jobs:
           SCOOP_TOKEN: ${{ secrets.SCOOP_TOKEN }}
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+      - uses: Sn0wo2/actions/podman@v1
+        with:
+          push: true
 
   chocolatey:
     if: ${{ inputs.chocolatey_only && !inputs.snapshot }}
